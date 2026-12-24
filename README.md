@@ -1,2 +1,88 @@
 # fhir-telemetry-pipeline
-Asynchronous clinical telemetry ingestion pipeline that validates, normalizes, and maps raw biomedical device data to HL7 FHIR R4 resources using a claim-check architecture, FastAPI, PostgreSQL, and SHA-256 object storage verification.
+
+[![CI](https://github.com/arapkirui513-hub/fhir-telemetry-pipeline/actions/workflows/ci.yml/badge.svg)](https://github.com/arapkirui513-hub/fhir-telemetry-pipeline/actions/workflows/ci.yml)
+
+Asynchronous clinical telemetry ingestion pipeline that validates, normalizes, and maps raw biomedical device data to **HL7 FHIR R4** `Observation` resources using a **Claim-Check architecture**, **FastAPI**, **PostgreSQL (SQLAlchemy 2.0 + `asyncpg`)**, and **SHA-256 object storage verification**.
+
+## Architecture Summary
+
+```text
+Device / Gateway
+      │  POST /v1/telemetry/ingest (strict Pydantic v2 validation, bounded size)
+      ▼
+FastAPI Ingest API (api.py)
+  1. Upload raw bytes to WORM ObjectStoreClient (KMS + streaming SHA-256)
+  2. Insert TelemetryClaim via ON CONFLICT (tenant_id, idempotency_key) DO NOTHING
+  3. Publish lightweight ClaimCheckEnvelope ONLY (zero raw FHIR JSON / PHI)
+  4. Return HTTP 202 Accepted + /v1/telemetry/jobs/{claim_id}
+      │
+      ▼
+Claim-Check Broker (queue.py) ──► Bounded TelemetryWorkerPool (worker.py)
+                                        │  asyncio.Semaphore + job timeout < visibility timeout
+                                        ▼
+                                 ClaimCheckProcessor (processor.py)
+                                   1. Atomic CAS: PENDING|FAILED_RETRYABLE -> PROCESSING
+                                   2. Fetch raw bytes & re-verify SHA-256 BEFORE JSON parsing
+                                   3. Normalize to HL7 FHIR R4 (LOINC/UCUM) via MapperService
+                                   4. Single DB transaction: insert fhir_observations + COMPLETED
+                                   5. Permanent failures -> DLQ_FAILED + telemetry_dlq_audit
+                                      Transient failures -> FAILED_RETRYABLE + full-jitter backoff
+```
+
+### Anti-Hallucination & PHI Safety Contract
+- **Fixed relational schema**: strictly 3 PostgreSQL tables — `telemetry_claims` (`UNIQUE(tenant_id, idempotency_key)`), `fhir_observations`, and `telemetry_dlq_audit`.
+- **Fixed lifecycle enum**: `ClaimStatus` = `PENDING`, `PROCESSING`, `COMPLETED`, `FAILED_RETRYABLE`, `DLQ_FAILED`. Normal CAS transitions treat `COMPLETED` and `DLQ_FAILED` as terminal; operator replay uses an explicit `reopen_for_replay` (`DLQ_FAILED -> FAILED_RETRYABLE`) path.
+- **Deterministic idempotency & storage keys**:
+  - Idempotency key: `{tenant_id}:{resource_type}:{resource_id}:{version_id}`
+  - WORM object key: `tenants/{tenant_id}/raw/{yyyy}/{mm}/{dd}/{idempotency_key}.json`
+- **Zero PHI leakage**: raw FHIR JSON and PHI never appear on message brokers, in logs, in HTTP 400/422 error responses, in `telemetry_dlq_audit`, or in exception strings.
+- **Strict persistence ordering**: object-store upload always precedes `telemetry_claims` insert; all database access uses SQLAlchemy 2.0 `AsyncSession` transactions inside repository modules.
+
+## Module Layout
+
+| Module | Responsibility |
+| --- | --- |
+| `src/fhir_telemetry/contracts.py` | `ClaimStatus`, frozen `ClaimCheckEnvelope`, deterministic idempotency key builder, and bounded inbound `TelemetryIngestRequest` / `TelemetryMeasurement` models |
+| `src/fhir_telemetry/models.py` | SQLAlchemy 2.0 ORM definitions for `telemetry_claims`, `fhir_observations`, and `telemetry_dlq_audit` with FKs, unique constraints, and composite indexes |
+| `src/fhir_telemetry/storage.py` | Async `ObjectStoreClient` protocol, `ObjectReceipt`, streaming SHA-256 verification, deterministic key builder, WORM `InMemoryObjectStoreClient`, and KMS/WORM `S3ObjectStoreClient` |
+| `src/fhir_telemetry/database.py` | Async SQLAlchemy 2.0 engine setup (`asyncpg` / `aiosqlite`) and transactional `DatabaseSessionManager` |
+| `src/fhir_telemetry/repositories.py` | Async `ClaimRepository`, `ObservationRepository`, and `DlqAuditRepository` with `ON CONFLICT DO NOTHING`, atomic CAS transitions, tenant isolation, and explicit replay reopen |
+| `src/fhir_telemetry/queue.py` | `QueuePublisher`, `QueueConsumer`, `QueueMessage`, `DlqQueueEntry`, `InMemoryQueuePublisher`, and `InMemoryQueueBroker` |
+| `src/fhir_telemetry/api.py` | FastAPI `create_app(...)` factory exposing `POST /v1/telemetry/ingest`, `GET /v1/telemetry/jobs/{claim_id}`, `GET /health/live`, and `GET /health/ready` |
+| `src/fhir_telemetry/worker.py` | `WorkerConfig` (prefetch 1–10, job timeout < visibility timeout), bounded-concurrency `TelemetryWorkerPool`, and graceful shutdown draining |
+| `src/fhir_telemetry/mapper.py` | `FhirMapperService` and `DefaultFhirMapperService` mapping vitals to HL7 FHIR R4 `Observation` records (LOINC `8867-4` Heart Rate `/min`, `59408-5` SpO2 `%`, etc.) |
+| `src/fhir_telemetry/processor.py` | `ClaimCheckProcessor` orchestrating atomic claim acquisition, SHA-256 verification, FHIR mapping, single-transaction completion, and error classification |
+| `src/fhir_telemetry/resilience.py` | `RetryPolicy` (exponential backoff + full jitter + clamped `Retry-After`), `ReplayResult`, and rate-limited, tenant-isolated `DlqReplayService` |
+
+## Local Stack (`docker-compose`)
+
+Spin up PostgreSQL 16, Redis 7, MinIO (with automatic bucket initialization), and the FastAPI service locally:
+
+```bash
+# 1. Copy local-only placeholder environment variables (never commit real secrets)
+cp .env.example .env
+
+# 2. Build and start the full stack
+docker compose up --build -d
+
+# 3. Verify API health probes
+curl -fsS http://localhost:8000/health/live
+curl -fsS http://localhost:8000/health/ready
+
+# 4. Tear down containers (add -v to remove named volumes)
+docker compose down
+```
+
+- FastAPI OpenAPI docs: `http://localhost:8000/docs`
+- MinIO Console: `http://localhost:9001`
+
+## Running Tests
+
+```bash
+# Create virtual environment and install package with dev dependencies
+uv venv
+uv pip install -e ".[dev]"
+
+# Run the full test suite
+.venv/bin/pytest -v
+```
