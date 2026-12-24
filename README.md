@@ -4,6 +4,24 @@
 
 Asynchronous clinical telemetry ingestion pipeline that validates, normalizes, and maps raw biomedical device data to **HL7 FHIR R4** `Observation` resources using a **Claim-Check architecture**, **FastAPI**, **PostgreSQL (SQLAlchemy 2.0 + `asyncpg`)**, and **SHA-256 object storage verification**.
 
+## Plain-English Overview (For Non-Technical Readers)
+
+### What problem does this solve?
+Hospital bedside monitors and wearable health devices constantly measure vital signs like heart rate and blood oxygen (SpO2). Different medical devices report those readings in different formats, while hospital medical record systems require one universal healthcare standard (**HL7 FHIR R4**). At the same time, patient data is strictly regulated: readings must never be lost, duplicated during network glitches, altered silently, or accidentally exposed in system logs.
+
+### How does it work? (The "Secure Coat-Check" Pattern)
+Instead of passing sensitive patient data around through background queues, this system works like a **secure coat-check counter**:
+
+1. **Lock the original reading in a vault:** When a device sends vital signs, the system immediately saves the original data into encrypted, write-once storage and creates a tamper-evident digital fingerprint (a SHA-256 checksum).
+2. **Hand out only a numbered ticket:** The system puts a lightweight tracking ticket (a *Claim Check*) into its background work queue—never the patient's health data itself.
+3. **Verify before translating:** Background workers pick up the ticket, fetch the locked file, verify that its digital fingerprint still matches (proving zero corruption or tampering), and translate the raw device measurements into standardized clinical vital-sign records.
+4. **Recover safely from errors:** If a temporary outage occurs, the system automatically retries with smart delays without creating duplicate patient records. If a file is corrupted or unreadable, it is quarantined for safe review and controlled replay—without ever leaking patient details into error messages or logs.
+
+### Why it matters
+- **Patient privacy by design:** Sensitive patient information never appears in message queues, error screens, or operational logs.
+- **Data integrity:** Every reading is cryptographically verified before it becomes part of a clinical record.
+- **Reliability at scale:** Handles bursts of device readings asynchronously, prevents duplicates on network retries, and supports multi-hospital data isolation.
+
 ## Architecture Summary
 
 ```text
