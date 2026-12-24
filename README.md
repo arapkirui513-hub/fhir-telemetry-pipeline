@@ -71,28 +71,44 @@ Claim-Check Broker (queue.py) ──► Bounded TelemetryWorkerPool (worker.py)
 | `src/fhir_telemetry/mapper.py` | `FhirMapperService` and `DefaultFhirMapperService` mapping vitals to HL7 FHIR R4 `Observation` records (LOINC `8867-4` Heart Rate `/min`, `59408-5` SpO2 `%`, etc.) |
 | `src/fhir_telemetry/processor.py` | `ClaimCheckProcessor` orchestrating atomic claim acquisition, SHA-256 verification, FHIR mapping, single-transaction completion, and error classification |
 | `src/fhir_telemetry/resilience.py` | `RetryPolicy` (exponential backoff + full jitter + clamped `Retry-After`), `ReplayResult`, and rate-limited, tenant-isolated `DlqReplayService` |
+| `src/fhir_telemetry/adapters.py` | Concrete `RedisQueueBroker` (`redis.asyncio`) and `Boto3AsyncS3Backend` (AWS S3 / MinIO) runtime adapters |
+| `alembic/` | Async SQLAlchemy 2.0 Alembic environment and versioned migration (`0001_initial_schema`) for the 3 fixed tables |
+| `scripts/demo_ingest.py` | Interactive CLI demo submitting synthetic vitals, verifying idempotency & tenant isolation, and polling job completion |
 
 ## Local Stack (`docker-compose`)
 
-Spin up PostgreSQL 16, Redis 7, MinIO (with automatic bucket initialization), and the FastAPI service locally:
+Spin up PostgreSQL 16, Redis 7, MinIO (with automatic bucket initialization), Alembic migrations (`alembic upgrade head`), FastAPI (`api`), and the async background worker (`worker`) locally:
 
 ```bash
 # 1. Copy local-only placeholder environment variables (never commit real secrets)
 cp .env.example .env
 
-# 2. Build and start the full stack
+# 2. Build and start the full stack (runs Alembic migrations automatically)
 docker compose up --build -d
 
 # 3. Verify API health probes
 curl -fsS http://localhost:8000/health/live
 curl -fsS http://localhost:8000/health/ready
 
-# 4. Tear down containers (add -v to remove named volumes)
+# 4. Run the interactive end-to-end demo (ingest -> MinIO -> Redis -> worker -> PostgreSQL)
+.venv/bin/python scripts/demo_ingest.py --base-url http://localhost:8000
+
+# 5. Tear down containers (add -v to remove named volumes)
 docker compose down
 ```
 
 - FastAPI OpenAPI docs: `http://localhost:8000/docs`
 - MinIO Console: `http://localhost:9001`
+
+### Database Migrations (Alembic)
+
+```bash
+# Apply migrations to target DATABASE_URL
+DATABASE_URL=postgresql+asyncpg://... .venv/bin/alembic upgrade head
+
+# Preview generated PostgreSQL DDL offline without connecting to a DB
+.venv/bin/alembic upgrade head --sql
+```
 
 ## Running Tests
 

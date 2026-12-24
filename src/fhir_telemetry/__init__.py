@@ -1,5 +1,10 @@
 """FHIR Telemetry Ingestion Pipeline package."""
 
+from fhir_telemetry.adapters import (
+    AsyncRedisLike,
+    Boto3AsyncS3Backend,
+    RedisQueueBroker,
+)
 from fhir_telemetry.api import (
     JobStatusResponse,
     LivenessResponse,
@@ -91,8 +96,10 @@ from fhir_telemetry.worker import (
 
 __all__ = [
     "ALLOWED_STATUS_TRANSITIONS",
+    "AsyncRedisLike",
     "AsyncS3Backend",
     "Base",
+    "Boto3AsyncS3Backend",
     "ClaimCheckEnvelope",
     "ClaimCheckProcessor",
     "ClaimNotFoundError",
@@ -135,6 +142,7 @@ __all__ = [
     "QueuePublisher",
     "ReadinessResponse",
     "ReceiptHandleNotFoundError",
+    "RedisQueueBroker",
     "ReplayResult",
     "RepositoryError",
     "RetryPolicy",

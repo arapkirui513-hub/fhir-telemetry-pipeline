@@ -10,8 +10,9 @@ WORKDIR /app
 RUN groupadd --gid 10001 appgroup \
     && useradd --uid 10001 --gid appgroup --shell /usr/sbin/nologin --create-home appuser
 
-# Copy package metadata, source code, and lightweight ASGI entrypoint
-COPY pyproject.toml README.md asgi.py ./
+# Copy package metadata, source code, migrations, and container entrypoints
+COPY pyproject.toml README.md alembic.ini asgi.py worker_main.py ./
+COPY alembic/ ./alembic/
 COPY src/ ./src/
 
 RUN python -m pip install --no-cache-dir --upgrade pip \
