@@ -378,3 +378,105 @@ class TestJobStatusAndHealthEndpoints:
             ready_fail = await client.get("/health/ready")
             assert ready_fail.status_code == 503
             assert ready_fail.json() == {"status": "unavailable", "queue": "unavailable"}
+
+    async def test_job_observations_endpoint_returns_fhir_payloads_and_enforces_tenant_isolation(
+        self,
+        db_manager: DatabaseSessionManager,
+    ) -> None:
+        from fhir_telemetry.mapper import DefaultFhirMapperService
+        from fhir_telemetry.processor import ClaimCheckProcessor
+
+        store = InMemoryObjectStoreClient(bucket="clinical-telemetry")
+        publisher = InMemoryQueuePublisher()
+        app = create_app(
+            object_store=store,
+            queue_publisher=publisher,
+            session_manager=db_manager,
+        )
+        processor = ClaimCheckProcessor(
+            object_store=store,
+            session_manager=db_manager,
+            mapper_service=DefaultFhirMapperService(),
+        )
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            ingest_resp = await client.post("/v1/telemetry/ingest", json=_sample_ingest_payload())
+            assert ingest_resp.status_code == 202
+            claim_id = ingest_resp.json()["claim_id"]
+
+            # Missing header -> 400
+            no_hdr = await client.get(f"/v1/telemetry/jobs/{claim_id}/observations")
+            assert no_hdr.status_code == 400
+
+            # Other tenant -> 404
+            wrong_tenant = await client.get(
+                f"/v1/telemetry/jobs/{claim_id}/observations",
+                headers={"X-Tenant-ID": "hosp-beta"},
+            )
+            assert wrong_tenant.status_code == 404
+
+            # Before worker completes -> 200 with 0 observations
+            pending_obs = await client.get(
+                f"/v1/telemetry/jobs/{claim_id}/observations",
+                headers={"X-Tenant-ID": "hosp-alpha"},
+            )
+            assert pending_obs.status_code == 200
+            assert pending_obs.json()["status"] == ClaimStatus.PENDING.value
+            assert pending_obs.json()["observation_count"] == 0
+            assert pending_obs.json()["observations"] == []
+
+            # Run ClaimCheckProcessor directly against the published envelope
+            await processor.handle(publisher.published[0])
+
+            # After worker completes -> returns normalized HL7 FHIR R4 Observation JSON
+            done_obs = await client.get(
+                f"/v1/telemetry/jobs/{claim_id}/observations",
+                headers={"X-Tenant-ID": "hosp-alpha"},
+            )
+            assert done_obs.status_code == 200
+            body = done_obs.json()
+            assert body["claim_id"] == claim_id
+            assert body["status"] == ClaimStatus.COMPLETED.value
+            assert body["observation_count"] == 1
+            obs = body["observations"][0]
+            assert obs["resourceType"] == "Observation"
+            assert obs["code"]["coding"][0]["code"] == "8867-4"
+            assert obs["valueQuantity"]["value"] == 76.0
+            assert obs["valueQuantity"]["unit"] == "/min"
+
+            # Unauthorized tenant still receives 404 after completion
+            wrong_after = await client.get(
+                f"/v1/telemetry/jobs/{claim_id}/observations",
+                headers={"X-Tenant-ID": "hosp-beta"},
+            )
+            assert wrong_after.status_code == 404
+
+    async def test_demo_ui_and_root_redirect(
+        self,
+        db_manager: DatabaseSessionManager,
+    ) -> None:
+        store = InMemoryObjectStoreClient(bucket="clinical-telemetry")
+        publisher = InMemoryQueuePublisher()
+        app = create_app(
+            object_store=store,
+            queue_publisher=publisher,
+            session_manager=db_manager,
+        )
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url="http://testserver",
+            follow_redirects=False,
+        ) as client:
+            root_resp = await client.get("/")
+            assert root_resp.status_code == 307
+            assert root_resp.headers["location"] == "/demo"
+
+            demo_resp = await client.get("/demo")
+            assert demo_resp.status_code == 200
+            assert "text/html" in demo_resp.headers["content-type"]
+            assert "Synthetic Data Only" in demo_resp.text
+            assert "/v1/telemetry/ingest" in demo_resp.text
+            assert "/observations" in demo_resp.text

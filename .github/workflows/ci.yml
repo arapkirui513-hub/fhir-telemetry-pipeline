@@ -35,3 +35,55 @@ jobs:
 
       - name: Run pytest suite
         run: pytest -v
+
+  docker-stack-smoke:
+    name: Docker Stack Smoke Test (PostgreSQL + Redis + RustFS)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install httpx for smoke client
+        run: pip install httpx
+
+      - name: Start full Docker Compose stack
+        run: docker compose up --build -d
+
+      - name: Wait for API readiness and verify /demo UI
+        run: |
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8000/health/ready; then
+              echo ""
+              break
+            fi
+            sleep 2
+          done
+          curl -fsS http://127.0.0.1:8000/health/ready
+          curl -fsS http://127.0.0.1:8000/demo | grep -q "Synthetic Data Only"
+
+      - name: Run end-to-end synthetic demo script against live stack
+        run: python scripts/demo_ingest.py --base-url http://127.0.0.1:8000 --tenant hosp-ci --assert-success
+
+      - name: Verify PostgreSQL persisted rows
+        run: |
+          CLAIMS=$(docker compose exec -T postgres psql -U fhir_local -d fhir_telemetry -tAc "SELECT count(*) FROM telemetry_claims WHERE tenant_id='hosp-ci' AND status='COMPLETED';")
+          OBS=$(docker compose exec -T postgres psql -U fhir_local -d fhir_telemetry -tAc "SELECT count(*) FROM fhir_observations WHERE tenant_id='hosp-ci';")
+          DLQ=$(docker compose exec -T postgres psql -U fhir_local -d fhir_telemetry -tAc "SELECT count(*) FROM telemetry_dlq_audit WHERE tenant_id='hosp-ci';")
+          echo "PostgreSQL counts: claims=$CLAIMS observations=$OBS dlq=$DLQ"
+          test "$CLAIMS" -eq 1
+          test "$OBS" -eq 2
+          test "$DLQ" -eq 0
+
+      - name: Dump container logs on failure
+        if: failure()
+        run: docker compose logs --tail=100
+
+      - name: Tear down Docker Compose stack
+        if: always()
+        run: docker compose down -v

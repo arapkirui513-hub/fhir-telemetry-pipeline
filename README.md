@@ -66,39 +66,57 @@ Claim-Check Broker (queue.py) ──► Bounded TelemetryWorkerPool (worker.py)
 | `src/fhir_telemetry/database.py` | Async SQLAlchemy 2.0 engine setup (`asyncpg` / `aiosqlite`) and transactional `DatabaseSessionManager` |
 | `src/fhir_telemetry/repositories.py` | Async `ClaimRepository`, `ObservationRepository`, and `DlqAuditRepository` with `ON CONFLICT DO NOTHING`, atomic CAS transitions, tenant isolation, and explicit replay reopen |
 | `src/fhir_telemetry/queue.py` | `QueuePublisher`, `QueueConsumer`, `QueueMessage`, `DlqQueueEntry`, `InMemoryQueuePublisher`, and `InMemoryQueueBroker` |
-| `src/fhir_telemetry/api.py` | FastAPI `create_app(...)` factory exposing `POST /v1/telemetry/ingest`, `GET /v1/telemetry/jobs/{claim_id}`, `GET /health/live`, and `GET /health/ready` |
+| `src/fhir_telemetry/api.py` | FastAPI `create_app(...)` factory exposing `POST /v1/telemetry/ingest`, `GET /v1/telemetry/jobs/{claim_id}`, `GET /v1/telemetry/jobs/{claim_id}/observations`, `GET /demo`, `GET /health/live`, and `GET /health/ready` |
+| `src/fhir_telemetry/demo_ui.py` | Self-contained zero-CDN synthetic Claim-Check sandbox web UI served at `GET /demo` |
 | `src/fhir_telemetry/worker.py` | `WorkerConfig` (prefetch 1–10, job timeout < visibility timeout), bounded-concurrency `TelemetryWorkerPool`, and graceful shutdown draining |
-| `src/fhir_telemetry/mapper.py` | `FhirMapperService` and `DefaultFhirMapperService` mapping vitals to HL7 FHIR R4 `Observation` records (LOINC `8867-4` Heart Rate `/min`, `59408-5` SpO2 `%`, etc.) |
+| `src/fhir_telemetry/mapper.py` | `FhirMapperService` and `DefaultFhirMapperService` mapping vitals to HL7 FHIR R4 `Observation` records (LOINC `8867-4` Heart Rate `/min`, `59408-5` SpO2 `%`, `9279-1` Respiratory Rate `/min`, `8310-5` Body Temp `Cel`) |
 | `src/fhir_telemetry/processor.py` | `ClaimCheckProcessor` orchestrating atomic claim acquisition, SHA-256 verification, FHIR mapping, single-transaction completion, and error classification |
 | `src/fhir_telemetry/resilience.py` | `RetryPolicy` (exponential backoff + full jitter + clamped `Retry-After`), `ReplayResult`, and rate-limited, tenant-isolated `DlqReplayService` |
-| `src/fhir_telemetry/adapters.py` | Concrete `RedisQueueBroker` (`redis.asyncio`) and `Boto3AsyncS3Backend` (AWS S3 / MinIO) runtime adapters |
+| `src/fhir_telemetry/adapters.py` | Concrete `RedisQueueBroker` (`redis.asyncio`) and `Boto3AsyncS3Backend` (AWS S3 / RustFS / S3-compatible) runtime adapters |
 | `alembic/` | Async SQLAlchemy 2.0 Alembic environment and versioned migration (`0001_initial_schema`) for the 3 fixed tables |
-| `scripts/demo_ingest.py` | Interactive CLI demo submitting synthetic vitals, verifying idempotency & tenant isolation, and polling job completion |
+| `scripts/demo_ingest.py` | End-to-end synthetic CLI verifier submitting vitals, checking idempotency, tenant isolation, mapped FHIR R4 observations, and zero-PHI 422 redaction |
 
-## Local Stack (`docker-compose`)
+## Interactive Synthetic Demo (`GET /demo`)
 
-Spin up PostgreSQL 16, Redis 7, MinIO (with automatic bucket initialization), Alembic migrations (`alembic upgrade head`), FastAPI (`api`), and the async background worker (`worker`) locally:
+Every deployment exposes an interactive synthetic sandbox at **`http://localhost:8000/demo`** (redirected from `/`) backed by the real ingestion endpoints, WORM Claim-Check flow, async worker pool, and HL7 FHIR R4 mapper. It includes clinical vitals presets (Normal Adult, ICU Tachycardia + Hypoxemia, Febrile Ward) plus one-click live proofs for **idempotency**, **multi-tenant 404 isolation**, and **zero-PHI HTTP 422 redaction**.
+
+> **Synthetic data only:** This sandbox is for architecture demonstrations using synthetic payloads—never submit real patient data (PHI).
+
+### Option A: Full Multi-Container Stack (`docker-compose`, recommended)
+
+Spin up **PostgreSQL 16**, **Redis 7**, **RustFS** (Apache-2.0 S3-compatible object store with `IfNoneMatch="*"` WORM and `ChecksumSHA256` support), automatic S3 bucket initialization (`s3-init`), Alembic migrations (`alembic upgrade head`), FastAPI (`api`), and the async worker (`worker`):
 
 ```bash
 # 1. Copy local-only placeholder environment variables (never commit real secrets)
 cp .env.example .env
 
-# 2. Build and start the full stack (runs Alembic migrations automatically)
+# 2. Build and start the full stack (runs bucket init + Alembic migrations automatically)
 docker compose up --build -d
 
 # 3. Verify API health probes
 curl -fsS http://localhost:8000/health/live
 curl -fsS http://localhost:8000/health/ready
 
-# 4. Run the interactive end-to-end demo (ingest -> MinIO -> Redis -> worker -> PostgreSQL)
-.venv/bin/python scripts/demo_ingest.py --base-url http://localhost:8000
+# 4. Run the end-to-end synthetic verification script (ingest -> RustFS -> Redis -> worker -> PostgreSQL)
+.venv/bin/python scripts/demo_ingest.py --base-url http://localhost:8000 --assert-success
 
 # 5. Tear down containers (add -v to remove named volumes)
 docker compose down
 ```
 
+- Interactive synthetic demo UI: `http://localhost:8000/demo`
 - FastAPI OpenAPI docs: `http://localhost:8000/docs`
-- MinIO Console: `http://localhost:9001`
+- RustFS S3 Console: `http://localhost:9001/rustfs/console/`
+
+### Option B: One-Command Single-Process Demo (No Docker Required)
+
+Run the API, in-memory WORM object store, in-memory Claim-Check broker, SQLite database, and embedded `TelemetryWorkerPool` in one process:
+
+```bash
+DEMO_MODE=true .venv/bin/uvicorn asgi:create_asgi_app --factory --host 127.0.0.1 --port 8000
+```
+
+Then open `http://127.0.0.1:8000/demo` or run `scripts/demo_ingest.py --base-url http://127.0.0.1:8000 --assert-success`.
 
 ### Database Migrations (Alembic)
 
