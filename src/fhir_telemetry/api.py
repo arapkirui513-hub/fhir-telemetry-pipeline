@@ -17,7 +17,7 @@ from uuid import UUID, uuid4
 
 from fastapi import FastAPI, Header, Request, status
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, ConfigDict, ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -28,7 +28,8 @@ from fhir_telemetry.contracts import (
     TelemetryIngestRequest,
 )
 from fhir_telemetry.database import DatabaseSessionManager
-from fhir_telemetry.models import TelemetryClaim
+from fhir_telemetry.demo_ui import render_demo_html
+from fhir_telemetry.models import FhirObservation, TelemetryClaim
 from fhir_telemetry.queue import QueuePublisher, QueuePublishError
 from fhir_telemetry.repositories import (
     ClaimRepository,
@@ -70,6 +71,17 @@ class JobStatusResponse(BaseModel):
     resource_type: str
     updated_at: datetime
     error_code: str | None = None
+
+
+class JobObservationsResponse(BaseModel):
+    """Tenant-scoped normalized HL7 FHIR R4 Observation resources persisted for a claim."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    claim_id: UUID
+    status: ClaimStatus
+    observation_count: int
+    observations: list[dict[str, Any]]
 
 
 class LivenessResponse(BaseModel):
@@ -254,6 +266,29 @@ def create_app(
             if audits:
                 error_code = audits[-1].error_code
         return claim, error_code
+
+    async def _lookup_claim_and_observations(
+        claim_id: UUID,
+        tenant_id: str,
+    ) -> tuple[TelemetryClaim | None, list[FhirObservation]]:
+        if session_manager is not None:
+            async with session_manager.session() as session:
+                c_repo = claim_repo_factory(session)
+                claim = await c_repo.get_by_id(claim_id, tenant_id)
+                if claim is None:
+                    return None, []
+                o_repo = observation_repo_factory(session)
+                observations = await o_repo.get_by_claim_id(claim.claim_id, tenant_id)
+                return claim, observations
+
+        assert claim_repository is not None
+        claim = await claim_repository.get_by_id(claim_id, tenant_id)
+        if claim is None:
+            return None, []
+        if observation_repository is None:
+            return claim, []
+        observations = await observation_repository.get_by_claim_id(claim.claim_id, tenant_id)
+        return claim, observations
 
     @app.post(
         "/v1/telemetry/ingest",
@@ -465,6 +500,63 @@ def create_app(
             updated_at=_ensure_utc(claim.updated_at),
             error_code=error_code,
         )
+
+    @app.get(
+        "/v1/telemetry/jobs/{claim_id}/observations",
+        response_model=JobObservationsResponse,
+    )
+    async def get_job_observations(
+        claim_id: UUID,
+        x_tenant_id: str | None = Header(default=None, alias="X-Tenant-ID"),
+    ) -> JobObservationsResponse | JSONResponse:
+        tenant_id = _validate_tenant_header(x_tenant_id)
+        if tenant_id is None:
+            return JSONResponse(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                content={
+                    "error_code": "INVALID_TENANT_HEADER",
+                    "detail": "A valid non-empty 'X-Tenant-ID' header is required.",
+                },
+            )
+
+        try:
+            claim, observations = await _lookup_claim_and_observations(claim_id, tenant_id)
+        except RepositoryError:
+            return JSONResponse(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                content={
+                    "error_code": "DATABASE_UNAVAILABLE",
+                    "detail": "Unable to retrieve mapped FHIR observations.",
+                },
+            )
+
+        if claim is None:
+            return JSONResponse(
+                status_code=status.HTTP_404_NOT_FOUND,
+                content={
+                    "error_code": "CLAIM_NOT_FOUND",
+                    "detail": "Telemetry job not found.",
+                },
+            )
+
+        fhir_docs = [obs.fhir_payload for obs in observations]
+        return JobObservationsResponse(
+            claim_id=claim.claim_id,
+            status=claim.status,
+            observation_count=len(fhir_docs),
+            observations=fhir_docs,
+        )
+
+    @app.get("/", include_in_schema=False)
+    async def root_redirect() -> RedirectResponse:
+        return RedirectResponse(
+            url="/demo",
+            status_code=status.HTTP_307_TEMPORARY_REDIRECT,
+        )
+
+    @app.get("/demo", response_class=HTMLResponse, include_in_schema=False)
+    async def interactive_demo() -> HTMLResponse:
+        return HTMLResponse(content=render_demo_html())
 
     @app.get(
         "/health/live",

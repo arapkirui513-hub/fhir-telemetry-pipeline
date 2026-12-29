@@ -359,7 +359,53 @@ class TestDemoIngestScript:
             assert summary.cross_tenant_blocked is True
             assert summary.final_status == ClaimStatus.COMPLETED.value
             assert summary.attempt_count == 1
+            assert summary.observation_count == 2
+            assert summary.phi_redaction_verified is True
         finally:
             await pool.stop()
             await asyncio.wait_for(worker_task, timeout=2.0)
             await db_manager.dispose()
+
+    async def test_demo_mode_asgi_app_runs_embedded_worker_end_to_end(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        repo_root = Path(__file__).resolve().parent.parent
+        if str(repo_root) not in sys.path:
+            sys.path.insert(0, str(repo_root))
+        import asgi
+
+        monkeypatch.setenv("DEMO_MODE", "true")
+        monkeypatch.setenv("DATABASE_URL", f"sqlite+aiosqlite:///{tmp_path / 'standalone_demo.db'}")
+        monkeypatch.delenv("STORAGE_BACKEND", raising=False)
+        monkeypatch.delenv("QUEUE_BACKEND", raising=False)
+        monkeypatch.delenv("EMBEDDED_WORKER", raising=False)
+        monkeypatch.delenv("AUTO_CREATE_TABLES", raising=False)
+
+        app = asgi.create_asgi_app()
+        assert app.state.demo_mode is True
+        assert app.state.embedded_worker is True
+
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+                demo_page = await client.get("/demo")
+                assert demo_page.status_code == 200
+                assert "Synthetic Data Only" in demo_page.text
+
+                summary = await demo_ingest.run_demo(
+                    base_url="http://testserver",
+                    tenant_id="hosp-demo-standalone",
+                    poll_timeout_seconds=5.0,
+                    poll_interval_seconds=0.05,
+                    client=client,
+                    quiet=True,
+                )
+
+        assert summary.duplicate_matched is True
+        assert summary.cross_tenant_blocked is True
+        assert summary.final_status == ClaimStatus.COMPLETED.value
+        assert summary.attempt_count == 1
+        assert summary.observation_count == 2
+        assert summary.phi_redaction_verified is True

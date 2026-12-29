@@ -10,13 +10,16 @@ WORKDIR /app
 RUN groupadd --gid 10001 appgroup \
     && useradd --uid 10001 --gid appgroup --shell /usr/sbin/nologin --create-home appuser
 
+# Install runtime dependencies from pyproject.toml in a cached layer before copying source
+COPY pyproject.toml ./
+RUN python -c 'import subprocess, sys, tomllib; deps = tomllib.load(open("pyproject.toml", "rb"))["project"]["dependencies"]; subprocess.check_call([sys.executable, "-m", "pip", "install", "--no-cache-dir", "setuptools>=68.0", "wheel", "uvicorn[standard]>=0.32.0", *deps])'
+
 # Copy package metadata, source code, migrations, and container entrypoints
-COPY pyproject.toml README.md alembic.ini asgi.py worker_main.py ./
+COPY README.md alembic.ini asgi.py worker_main.py ./
 COPY alembic/ ./alembic/
 COPY src/ ./src/
 
-RUN python -m pip install --no-cache-dir --upgrade pip \
-    && pip install --no-cache-dir . "uvicorn[standard]>=0.32.0" \
+RUN pip install --no-cache-dir --no-deps --no-build-isolation . \
     && chown -R appuser:appgroup /app
 
 USER appuser

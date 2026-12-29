@@ -28,43 +28,65 @@ services:
       timeout: 3s
       retries: 10
 
-  minio:
-    image: minio/minio:latest
-    command: server /data --console-address ":9001"
+  rustfs:
+    image: rustfs/rustfs:latest
     env_file:
       - .env.example
     environment:
       # Local-only dev placeholders (never use in production)
-      MINIO_ROOT_USER: ${AWS_ACCESS_KEY_ID:-minio_local_access_key}
-      MINIO_ROOT_PASSWORD: ${AWS_SECRET_ACCESS_KEY:-minio_local_secret_change_me}
+      RUSTFS_VOLUMES: /data
+      RUSTFS_ADDRESS: ":9000"
+      RUSTFS_CONSOLE_ADDRESS: ":9001"
+      RUSTFS_CONSOLE_ENABLE: "true"
+      RUSTFS_ACCESS_KEY: ${AWS_ACCESS_KEY_ID:-rustfs_local_access_key}
+      RUSTFS_SECRET_KEY: ${AWS_SECRET_ACCESS_KEY:-rustfs_local_secret_change_me}
     ports:
       - "9000:9000"
       - "9001:9001"
     volumes:
-      - minio_data:/data
+      - rustfs_data:/data
     healthcheck:
-      test: ["CMD", "mc", "ready", "local"]
+      test: ["CMD-SHELL", "curl -fsS http://localhost:9000/health >/dev/null"]
       interval: 5s
       timeout: 5s
       retries: 10
 
-  minio-init:
-    image: minio/mc:latest
+  s3-init:
+    build:
+      context: .
+      dockerfile: Dockerfile
     depends_on:
-      minio:
+      rustfs:
         condition: service_healthy
     env_file:
       - .env.example
     environment:
+      S3_ENDPOINT_URL: ${S3_ENDPOINT_URL:-http://rustfs:9000}
       S3_BUCKET: ${S3_BUCKET:-clinical-telemetry-local}
-      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-minio_local_access_key}
-      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-minio_local_secret_change_me}
-    entrypoint:
-      - /bin/sh
+      AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION:-us-east-1}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-rustfs_local_access_key}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-rustfs_local_secret_change_me}
+    command:
+      - python
       - -c
       - |
-        mc alias set local http://minio:9000 "$${AWS_ACCESS_KEY_ID}" "$${AWS_SECRET_ACCESS_KEY}"
-        mc mb --ignore-existing "local/$${S3_BUCKET}"
+        import os, boto3
+        from botocore.config import Config
+        from botocore.exceptions import ClientError
+        bucket = os.environ["S3_BUCKET"]
+        client = boto3.client(
+            "s3",
+            endpoint_url=os.environ["S3_ENDPOINT_URL"],
+            region_name=os.environ.get("AWS_DEFAULT_REGION", "us-east-1"),
+            aws_access_key_id=os.environ["AWS_ACCESS_KEY_ID"],
+            aws_secret_access_key=os.environ["AWS_SECRET_ACCESS_KEY"],
+            config=Config(signature_version="s3v4", s3={"addressing_style": "path"}),
+        )
+        try:
+            client.head_bucket(Bucket=bucket)
+        except ClientError:
+            client.create_bucket(Bucket=bucket)
+        print(f"Bucket ready: {bucket}")
     restart: "no"
 
   migrate:
@@ -94,13 +116,13 @@ services:
       REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
       WORKER_QUEUE_NAME: ${WORKER_QUEUE_NAME:-fast_ingest}
       STORAGE_BACKEND: ${STORAGE_BACKEND:-s3}
-      S3_ENDPOINT_URL: ${S3_ENDPOINT_URL:-http://minio:9000}
+      S3_ENDPOINT_URL: ${S3_ENDPOINT_URL:-http://rustfs:9000}
       S3_BUCKET: ${S3_BUCKET:-clinical-telemetry-local}
       S3_KMS_KEY_ID: ${S3_KMS_KEY_ID:-local-dev-kms-key-placeholder}
       S3_LOCAL_DEV_NO_KMS: ${S3_LOCAL_DEV_NO_KMS:-true}
       AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION:-us-east-1}
-      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-minio_local_access_key}
-      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-minio_local_secret_change_me}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-rustfs_local_access_key}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-rustfs_local_secret_change_me}
     ports:
       - "8000:8000"
     depends_on:
@@ -108,9 +130,9 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
-      minio:
+      rustfs:
         condition: service_healthy
-      minio-init:
+      s3-init:
         condition: service_completed_successfully
       migrate:
         condition: service_completed_successfully
@@ -129,25 +151,25 @@ services:
       WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-4}
       WORKER_PREFETCH_LIMIT: ${WORKER_PREFETCH_LIMIT:-4}
       STORAGE_BACKEND: ${STORAGE_BACKEND:-s3}
-      S3_ENDPOINT_URL: ${S3_ENDPOINT_URL:-http://minio:9000}
+      S3_ENDPOINT_URL: ${S3_ENDPOINT_URL:-http://rustfs:9000}
       S3_BUCKET: ${S3_BUCKET:-clinical-telemetry-local}
       S3_KMS_KEY_ID: ${S3_KMS_KEY_ID:-local-dev-kms-key-placeholder}
       S3_LOCAL_DEV_NO_KMS: ${S3_LOCAL_DEV_NO_KMS:-true}
       AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION:-us-east-1}
-      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-minio_local_access_key}
-      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-minio_local_secret_change_me}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-rustfs_local_access_key}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-rustfs_local_secret_change_me}
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
-      minio:
+      rustfs:
         condition: service_healthy
-      minio-init:
+      s3-init:
         condition: service_completed_successfully
       migrate:
         condition: service_completed_successfully
 
 volumes:
   postgres_data:
-  minio_data:
+  rustfs_data:
