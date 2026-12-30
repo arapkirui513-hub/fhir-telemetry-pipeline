@@ -7,7 +7,7 @@ import logging
 import os
 import signal
 
-from asgi import build_object_store
+from asgi import _env_flag, build_object_store
 from fhir_telemetry.adapters import RedisQueueBroker
 from fhir_telemetry.database import DatabaseSessionManager
 from fhir_telemetry.mapper import DefaultFhirMapperService
@@ -34,6 +34,7 @@ async def run_worker() -> None:
     prefetch_limit = int(os.getenv("WORKER_PREFETCH_LIMIT", "4"))
     job_timeout = float(os.getenv("WORKER_JOB_TIMEOUT_SECONDS", "25.0"))
     visibility_timeout = float(os.getenv("WORKER_VISIBILITY_TIMEOUT_SECONDS", "60.0"))
+    kenya_core_mode = _env_flag("FHIR_KENYA_CORE_MODE", default=False)
 
     session_manager = DatabaseSessionManager.from_url(database_url)
     object_store = build_object_store()
@@ -42,7 +43,7 @@ async def run_worker() -> None:
     processor = ClaimCheckProcessor(
         object_store=object_store,
         session_manager=session_manager,
-        mapper_service=DefaultFhirMapperService(),
+        mapper_service=DefaultFhirMapperService(kenya_core=kenya_core_mode),
     )
     pool = TelemetryWorkerPool(
         config=WorkerConfig(
