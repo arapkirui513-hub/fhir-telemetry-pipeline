@@ -60,7 +60,7 @@ Claim-Check Broker (queue.py) ──► Bounded TelemetryWorkerPool (worker.py)
 
 | Module | Responsibility |
 | --- | --- |
-| `src/fhir_telemetry/contracts.py` | `ClaimStatus`, frozen `ClaimCheckEnvelope`, deterministic idempotency key builder, and bounded inbound `TelemetryIngestRequest` / `TelemetryMeasurement` models |
+| `src/fhir_telemetry/contracts.py` | `ClaimStatus`, frozen `ClaimCheckEnvelope`, deterministic idempotency key builder, and bounded inbound `TelemetryIngestRequest` (including optional `encounter_id`) / `TelemetryMeasurement` models |
 | `src/fhir_telemetry/models.py` | SQLAlchemy 2.0 ORM definitions for `telemetry_claims`, `fhir_observations`, and `telemetry_dlq_audit` with FKs, unique constraints, and composite indexes |
 | `src/fhir_telemetry/storage.py` | Async `ObjectStoreClient` protocol, `ObjectReceipt`, streaming SHA-256 verification, deterministic key builder, WORM `InMemoryObjectStoreClient`, and KMS/WORM `S3ObjectStoreClient` |
 | `src/fhir_telemetry/database.py` | Async SQLAlchemy 2.0 engine setup (`asyncpg` / `aiosqlite`) and transactional `DatabaseSessionManager` |
@@ -69,7 +69,7 @@ Claim-Check Broker (queue.py) ──► Bounded TelemetryWorkerPool (worker.py)
 | `src/fhir_telemetry/api.py` | FastAPI `create_app(...)` factory exposing `POST /v1/telemetry/ingest`, `GET /v1/telemetry/jobs/{claim_id}`, `GET /v1/telemetry/jobs/{claim_id}/observations`, `GET /demo`, `GET /health/live`, and `GET /health/ready` |
 | `src/fhir_telemetry/demo_ui.py` | Self-contained zero-CDN synthetic Claim-Check sandbox web UI served at `GET /demo` |
 | `src/fhir_telemetry/worker.py` | `WorkerConfig` (prefetch 1–10, job timeout < visibility timeout), bounded-concurrency `TelemetryWorkerPool`, and graceful shutdown draining |
-| `src/fhir_telemetry/mapper.py` | `FhirMapperService` and `DefaultFhirMapperService` mapping vitals to HL7 FHIR R4 `Observation` records (LOINC `8867-4` Heart Rate `/min`, `59408-5` SpO2 `%`, `9279-1` Respiratory Rate `/min`, `8310-5` Body Temp `Cel`) |
+| `src/fhir_telemetry/mapper.py` | `FhirMapperService` and `DefaultFhirMapperService` mapping vitals to HL7 FHIR R4 `Observation` records (64-char R4 `id` enforcement, optional `encounter` reference, opt-in `FHIR_KENYA_CORE_MODE` for `KenyaCoreObservation`, and LOINC `8867-4` Heart Rate `/min`, `59408-5` + `2708-6` SpO2 `%`, `9279-1` Respiratory Rate `/min`, `8310-5` Body Temp `Cel`) |
 | `src/fhir_telemetry/processor.py` | `ClaimCheckProcessor` orchestrating atomic claim acquisition, SHA-256 verification, FHIR mapping, single-transaction completion, and error classification |
 | `src/fhir_telemetry/resilience.py` | `RetryPolicy` (exponential backoff + full jitter + clamped `Retry-After`), `ReplayResult`, and rate-limited, tenant-isolated `DlqReplayService` |
 | `src/fhir_telemetry/adapters.py` | Concrete `RedisQueueBroker` (`redis.asyncio`) and `Boto3AsyncS3Backend` (AWS S3 / RustFS / S3-compatible) runtime adapters |
