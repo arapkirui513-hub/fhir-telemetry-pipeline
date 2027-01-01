@@ -28,6 +28,9 @@ from fhir_telemetry.database import (
 )
 from fhir_telemetry.mapper import (
     DEFAULT_LOINC_TERMINOLOGY,
+    FHIR_MAX_ID_LENGTH,
+    KENYA_CORE_OBSERVATION_PROFILE,
+    VITAL_SIGNS_PROFILE,
     DefaultFhirMapperService,
     FhirMapperService,
     LoincTerminologyEntry,
@@ -112,6 +115,7 @@ __all__ = [
     "DlqQueueEntry",
     "DlqReplayService",
     "EncryptionPolicyError",
+    "FHIR_MAX_ID_LENGTH",
     "FhirMapperService",
     "FhirObservation",
     "InMemoryObjectStoreClient",
@@ -120,6 +124,7 @@ __all__ = [
     "IntegrityVerificationError",
     "InvalidStatusTransitionError",
     "JobStatusResponse",
+    "KENYA_CORE_OBSERVATION_PROFILE",
     "LivenessResponse",
     "LoincTerminologyEntry",
     "MAX_MEASUREMENTS_PER_INGEST",
@@ -158,6 +163,7 @@ __all__ = [
     "TelemetryIngestResponse",
     "TelemetryMeasurement",
     "TelemetryWorkerPool",
+    "VITAL_SIGNS_PROFILE",
     "WorkerConfig",
     "build_idempotency_key",
     "build_object_key",

@@ -11,7 +11,9 @@ Strict PHI safety & mapping rules:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -29,6 +31,12 @@ OBSERVATION_CATEGORY_SYSTEM: Final[str] = (
     "http://terminology.hl7.org/CodeSystem/observation-category"
 )
 VITAL_SIGNS_PROFILE: Final[str] = "http://hl7.org/fhir/StructureDefinition/vitalsigns"
+KENYA_CORE_OBSERVATION_PROFILE: Final[str] = (
+    "https://fhir.dha.go.ke/core/StructureDefinition/kenya-core-observation"
+)
+FHIR_MAX_ID_LENGTH: Final[int] = 64
+FHIR_ID_PATTERN: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9\-\.]{1,64}$")
+_FHIR_ID_DISALLOWED_RE: Final[re.Pattern[str]] = re.compile(r"[^A-Za-z0-9\-\.]")
 
 
 class MapperError(Exception):
@@ -57,6 +65,7 @@ class LoincTerminologyEntry:
     accepted_units: frozenset[str]
     min_value: float
     max_value: float
+    additional_codings: tuple[tuple[str, str, str], ...] = ()
 
 
 _HEART_RATE_ENTRY = LoincTerminologyEntry(
@@ -75,6 +84,9 @@ _SPO2_ENTRY = LoincTerminologyEntry(
     accepted_units=frozenset({"%", "percent", "pct"}),
     min_value=0.0,
     max_value=100.0,
+    additional_codings=(
+        (LOINC_SYSTEM, "2708-6", "Oxygen saturation in Arterial blood"),
+    ),
 )
 
 _RESPIRATORY_RATE_ENTRY = LoincTerminologyEntry(
@@ -100,7 +112,7 @@ DEFAULT_LOINC_TERMINOLOGY: Final[dict[str, LoincTerminologyEntry]] = {
     "8867-4": _HEART_RATE_ENTRY,
     "hr": _HEART_RATE_ENTRY,
     "heart_rate": _HEART_RATE_ENTRY,
-    # SpO2 aliases -> LOINC 59408-5 (%)
+    # SpO2 aliases -> LOINC 59408-5 + 2708-6 (%)
     "59408-5": _SPO2_ENTRY,
     "2708-6": _SPO2_ENTRY,
     "spo2": _SPO2_ENTRY,
@@ -136,6 +148,7 @@ class DefaultFhirMapperService:
         *,
         terminology: Mapping[str, LoincTerminologyEntry] | None = None,
         default_timeout_seconds: float | None = 10.0,
+        kenya_core: bool = False,
     ) -> None:
         if default_timeout_seconds is not None and default_timeout_seconds <= 0:
             raise ValueError("'default_timeout_seconds' must be > 0 when specified.")
@@ -144,6 +157,7 @@ class DefaultFhirMapperService:
             k.strip().lower(): v for k, v in source_map.items()
         }
         self._default_timeout_seconds = default_timeout_seconds
+        self._kenya_core = kenya_core
 
     async def map_payload(
         self,
@@ -199,6 +213,9 @@ class DefaultFhirMapperService:
         now_utc = datetime.now(timezone.utc)
         subject_ref = f"Patient/{ingest.patient_id}"
         device_ref = f"Device/{ingest.device_id}"
+        profile_urls = [
+            KENYA_CORE_OBSERVATION_PROFILE if self._kenya_core else VITAL_SIGNS_PROFILE
+        ]
         observations: list[FhirObservation] = []
 
         for idx, measurement in enumerate(ingest.measurements):
@@ -223,12 +240,24 @@ class DefaultFhirMapperService:
             effective_utc = measurement.effective_at.astimezone(timezone.utc)
             fhir_resource_id = self._build_fhir_resource_id(ingest.resource_id, idx)
 
+            codings: list[dict[str, str]] = [
+                {
+                    "system": LOINC_SYSTEM,
+                    "code": norm.loinc_code,
+                    "display": norm.display,
+                },
+                *[
+                    {"system": system, "code": code, "display": display}
+                    for system, code, display in norm.additional_codings
+                ],
+            ]
+
             fhir_doc: dict[str, Any] = {
                 "resourceType": "Observation",
                 "id": fhir_resource_id,
                 "meta": {
                     "versionId": ingest.version_id,
-                    "profile": [VITAL_SIGNS_PROFILE],
+                    "profile": profile_urls,
                 },
                 "status": measurement.status,
                 "category": [
@@ -243,13 +272,7 @@ class DefaultFhirMapperService:
                     }
                 ],
                 "code": {
-                    "coding": [
-                        {
-                            "system": LOINC_SYSTEM,
-                            "code": norm.loinc_code,
-                            "display": norm.display,
-                        }
-                    ],
+                    "coding": codings,
                     "text": norm.display,
                 },
                 "subject": {"reference": subject_ref},
@@ -262,6 +285,8 @@ class DefaultFhirMapperService:
                     "code": norm.ucum_unit,
                 },
             }
+            if ingest.encounter_id is not None:
+                fhir_doc["encounter"] = {"reference": f"Encounter/{ingest.encounter_id}"}
 
             observations.append(
                 FhirObservation(
@@ -288,6 +313,15 @@ class DefaultFhirMapperService:
 
     @staticmethod
     def _build_fhir_resource_id(resource_id: str, index: int) -> str:
+        """Build a deterministic FHIR R4 Resource.id matching [A-Za-z0-9\\-\\.]{1,64}."""
         suffix = f"-{index}"
-        max_prefix_len = 128 - len(suffix)
-        return f"{resource_id[:max_prefix_len]}{suffix}"
+        candidate = f"{resource_id}{suffix}"
+        if FHIR_ID_PATTERN.fullmatch(candidate):
+            return candidate
+
+        sanitized = _FHIR_ID_DISALLOWED_RE.sub("-", resource_id).strip("-") or "obs"
+        digest = hashlib.sha256(resource_id.encode("utf-8")).hexdigest()[:8]
+        hashed_suffix = f"-{digest}{suffix}"
+        max_prefix_len = FHIR_MAX_ID_LENGTH - len(hashed_suffix)
+        prefix = sanitized[:max_prefix_len].rstrip("-") or "obs"
+        return f"{prefix}{hashed_suffix}"

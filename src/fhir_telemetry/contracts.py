@@ -216,6 +216,7 @@ class TelemetryIngestRequest(BaseModel):
     schema_version: str = Field(default="1.0.0", min_length=1, max_length=32)
     recorded_at: datetime
     correlation_id: str | None = Field(default=None, min_length=1, max_length=128)
+    encounter_id: str | None = Field(default=None, min_length=1, max_length=128)
     measurements: tuple[TelemetryMeasurement, ...] = Field(
         ...,
         min_length=1,
@@ -269,6 +270,13 @@ class TelemetryIngestRequest(BaseModel):
     def _check_correlation_id(cls, value: str | None) -> str | None:
         if value is not None:
             return _validate_non_blank_identifier(value, "correlation_id")
+        return value
+
+    @field_validator("encounter_id")
+    @classmethod
+    def _check_encounter_id(cls, value: str | None) -> str | None:
+        if value is not None:
+            return _validate_non_blank_identifier(value, "encounter_id")
         return value
 
     @model_validator(mode="after")

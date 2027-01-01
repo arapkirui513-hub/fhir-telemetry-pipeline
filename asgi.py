@@ -126,7 +126,9 @@ def create_asgi_app() -> FastAPI:
             processor = ClaimCheckProcessor(
                 object_store=object_store,
                 session_manager=session_manager,
-                mapper_service=DefaultFhirMapperService(),
+                mapper_service=DefaultFhirMapperService(
+                    kenya_core=_env_flag("FHIR_KENYA_CORE_MODE", default=False),
+                ),
             )
             worker_pool = TelemetryWorkerPool(
                 config=WorkerConfig(
